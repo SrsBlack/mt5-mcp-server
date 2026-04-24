@@ -14,7 +14,7 @@ Connects Claude to a running MT5 terminal via the official `MetaTrader5` Python 
 - "Close my ETHUSD position"
 - "What's the multi-timeframe view on XAUUSD right now?"
 
-## The 16 tools
+## The 17 tools
 
 | Tool | Purpose |
 |------|---------|
@@ -34,6 +34,22 @@ Connects Claude to a running MT5 terminal via the official `MetaTrader5` Python 
 | `mt5_orders_get` | List pending orders |
 | `mt5_history_deals` | Closed deal history |
 | `mt5_history_orders` | Historical order records |
+| `mt5_screenshot_chart` | PNG screenshot of the MT5 terminal window (Windows) |
+
+### About `mt5_screenshot_chart`
+
+Captures whatever MT5 is currently showing using the Windows `PrintWindow` API,
+so the image is clean even if other windows are sitting on top. Writes a PNG
+to `<server-dir>/screenshots/mt5_<symbol>_<timestamp>.png` and returns the
+path plus image dimensions.
+
+The tool does **not** switch charts, focus windows, or open new chart tabs —
+it captures MT5 as-is. If you want a specific chart visible, click its tab
+in MT5 first (or maximize it).
+
+Requires `pywin32` and `Pillow`. Listed in `requirements.txt`. Everything
+else in the server works even if these aren't installed (the tool just
+returns a clear error).
 
 ## Requirements
 

@@ -2,7 +2,8 @@
 MT5 MCP Server — Full-featured MetaTrader 5 control for Claude Code.
 
 Provides account info, positions, trade history, OHLCV data,
-order execution, SL/TP modification, and position closing.
+order execution, SL/TP modification, position closing, and visual
+chart screenshots (Windows-only).
 
 Runs as a stdio MCP server alongside the TradingView MCP.
 """
@@ -11,12 +12,24 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import MetaTrader5 as mt5
 from mcp.server.fastmcp import FastMCP
+
+# Screenshot support — optional; only loaded if available (Windows-only deps)
+try:
+    import win32gui  # type: ignore
+    import win32ui  # type: ignore
+    from ctypes import windll  # stdlib
+    from PIL import Image  # type: ignore
+    _SCREENSHOT_AVAILABLE = True
+except ImportError:
+    _SCREENSHOT_AVAILABLE = False
 
 # ── Symbol mapping (matches bridge/config.py) ────────────────────────────────
 
@@ -878,6 +891,212 @@ def mt5_multi_tf_ohlcv(
         }
 
     return {"symbol": broker_sym, "timeframes": results}
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# SCREENSHOT (Windows-only via PrintWindow — captures MT5 buffer directly,
+# bypassing window overlap so we see the actual MT5 content even when other
+# windows sit on top)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+def _find_mt5_main_hwnd() -> int | None:
+    """Return the HWND of the first visible MT5 terminal window, or None."""
+    result: list[int] = []
+
+    def _enum(hwnd: int, _lparam: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        title = win32gui.GetWindowText(hwnd)
+        # MT5 title contains the account number + broker server + chart symbol.
+        # Match on the broker-framework keyword instead of a specific broker.
+        if "MetaTrader" in title or "MetaQuotes" in title:
+            result.append(hwnd)
+            return False
+        # Fallback: match by class name (terminal64's main class)
+        cls = win32gui.GetClassName(hwnd)
+        if cls and cls.startswith("MetaQuotes"):
+            result.append(hwnd)
+            return False
+        return True
+
+    win32gui.EnumWindows(_enum, None)
+    if result:
+        return result[0]
+    # Last resort: scan for any process named terminal64's main window.
+    # terminal64 main window often has class "MetaQuotes::MetaTrader::Allwin".
+    def _enum_class(hwnd: int, _lparam: Any) -> bool:
+        if not win32gui.IsWindowVisible(hwnd):
+            return True
+        cls = win32gui.GetClassName(hwnd)
+        if cls and "MetaQuotes" in cls:
+            result.append(hwnd)
+            return False
+        return True
+
+    win32gui.EnumWindows(_enum_class, None)
+    return result[0] if result else None
+
+
+def _find_chart_child_hwnd(parent_hwnd: int, symbol_substr: str) -> int | None:
+    """Find an MT5 chart child window whose title contains the given substring.
+
+    MT5 chart sub-windows have titles like 'EURUSD,H1' or 'BTCUSD,M15'.
+    Matching is case-insensitive on a substring of the window title.
+    """
+    result: list[int] = []
+    needle = symbol_substr.upper()
+
+    def _enum(hwnd: int, _lparam: Any) -> bool:
+        title = win32gui.GetWindowText(hwnd).upper()
+        if needle and needle in title:
+            result.append(hwnd)
+            return False
+        return True
+
+    win32gui.EnumChildWindows(parent_hwnd, _enum, None)
+    return result[0] if result else None
+
+
+def _capture_hwnd_to_png(hwnd: int, out_path: str) -> tuple[int, int]:
+    """Capture a window by HWND to PNG via PrintWindow. Returns (width, height)."""
+    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+    w, h = right - left, bottom - top
+    if w <= 0 or h <= 0:
+        raise RuntimeError(f"Invalid window rect for hwnd {hwnd}: {(left,top,right,bottom)}")
+
+    hwnd_dc = win32gui.GetWindowDC(hwnd)
+    try:
+        mfc_dc = win32ui.CreateDCFromHandle(hwnd_dc)
+        save_dc = mfc_dc.CreateCompatibleDC()
+        save_bitmap = win32ui.CreateBitmap()
+        save_bitmap.CreateCompatibleBitmap(mfc_dc, w, h)
+        save_dc.SelectObject(save_bitmap)
+
+        # flag 3 = PW_RENDERFULLCONTENT | PW_CLIENTONLY — captures the rendered
+        # contents of the window from its internal buffer (works even when
+        # minimized or obscured). Flag 0 is also valid but 3 is the robust choice.
+        result = windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 3)
+        if result != 1:
+            # fall back to flag 0 (PW_CLIENTONLY) — some windows refuse 3
+            windll.user32.PrintWindow(hwnd, save_dc.GetSafeHdc(), 0)
+
+        bmpinfo = save_bitmap.GetInfo()
+        bmpstr = save_bitmap.GetBitmapBits(True)
+        img = Image.frombuffer(
+            "RGB",
+            (bmpinfo["bmWidth"], bmpinfo["bmHeight"]),
+            bmpstr, "raw", "BGRX", 0, 1,
+        )
+        img.save(out_path)
+
+        win32gui.DeleteObject(save_bitmap.GetHandle())
+        save_dc.DeleteDC()
+        mfc_dc.DeleteDC()
+    finally:
+        win32gui.ReleaseDC(hwnd, hwnd_dc)
+
+    return w, h
+
+
+@mcp.tool()
+def mt5_screenshot_chart(
+    symbol: str = "",
+    output_dir: str = "",
+    prefer_child: bool = False,
+) -> dict:
+    """Capture a screenshot of the MT5 terminal window (or a specific chart).
+
+    Uses the Windows PrintWindow API to capture MT5's rendered buffer directly,
+    so the screenshot is clean even if other windows are sitting on top.
+
+    DEFAULT BEHAVIOR (recommended): captures the full MT5 main window. This
+    always works and gives a useful view of the active chart + panels.
+
+    CHART CHILD CAPTURE (prefer_child=True): attempts to find a chart sub-window
+    whose title matches `symbol` and capture only that. This is fragile —
+    MT5's MDI child windows can be minimized thumbnails (a 'USDCHF,H1' child
+    may be only 300x200 pixels) or auxiliary panels that happen to share the
+    symbol name. If the captured width < 400 pixels, a warning is returned.
+
+    This tool does NOT switch charts, open new ones, or focus windows. It
+    captures whatever MT5 is showing right now. To see a specific chart,
+    click its tab in MT5 first, or maximize the chart you want.
+
+    Args:
+        symbol: Optional symbol substring for chart-child matching.
+                Only used when prefer_child=True.
+        output_dir: Optional directory to save the PNG. Defaults to
+                    <server-dir>/screenshots/.
+        prefer_child: If True AND symbol matches a child window, capture just
+                      that child. Off by default because results are unreliable.
+
+    Returns:
+        {
+          "success": bool,
+          "path": "<absolute png path>",
+          "symbol_requested": str,
+          "captured": "chart_child" | "main_window",
+          "width": int, "height": int,
+          "main_window_title": str,
+          "warning": str | None,   # present if captured image may be useless
+        }
+    """
+    if not _SCREENSHOT_AVAILABLE:
+        return {
+            "success": False,
+            "error": "Screenshot deps missing. Install: pip install pywin32 pillow",
+        }
+
+    try:
+        main_hwnd = _find_mt5_main_hwnd()
+        if not main_hwnd:
+            return {"success": False, "error": "MT5 terminal window not found. Is MT5 running?"}
+        main_title = win32gui.GetWindowText(main_hwnd)
+
+        captured = "main_window"
+        target_hwnd = main_hwnd
+        if prefer_child and symbol:
+            child = _find_chart_child_hwnd(main_hwnd, symbol)
+            if child:
+                target_hwnd = child
+                captured = "chart_child"
+
+        # Resolve output dir — default = <server_dir>/screenshots/
+        if not output_dir:
+            server_dir = Path(__file__).parent
+            out_dir = server_dir / "screenshots"
+        else:
+            out_dir = Path(output_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        # Name: mt5_{symbol_or_main}_{YYYYMMDD_HHMMSS}.png
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_sym = (symbol or "main").replace(":", "_").replace("/", "_").replace("!", "")
+        out_path = out_dir / f"mt5_{safe_sym}_{stamp}.png"
+
+        w, h = _capture_hwnd_to_png(target_hwnd, str(out_path))
+
+        warning = None
+        if captured == "chart_child" and (w < 400 or h < 300):
+            warning = (
+                f"Captured child window is only {w}x{h} px — likely a minimized "
+                f"chart tab thumbnail, not the active chart. Retry without "
+                f"prefer_child, or maximize the chart in MT5 first."
+            )
+
+        return {
+            "success": True,
+            "path": str(out_path.absolute()),
+            "symbol_requested": symbol,
+            "captured": captured,
+            "width": w,
+            "height": h,
+            "main_window_title": main_title,
+            "warning": warning,
+        }
+    except Exception as e:
+        return {"success": False, "error": f"{type(e).__name__}: {e}"}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

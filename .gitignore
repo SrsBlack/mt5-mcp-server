@@ -28,3 +28,8 @@ Thumbs.db
 
 # Log files
 *.log
+
+# Screenshots are runtime output — don't commit them
+screenshots/
+test_screenshot.png
+test_printwindow.png

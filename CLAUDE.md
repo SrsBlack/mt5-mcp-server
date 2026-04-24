@@ -36,6 +36,11 @@ Full MetaTrader 5 control: account, positions, charts, trade execution, and hist
 | `mt5_history_deals` | Closed trades over N days |
 | `mt5_history_orders` | Order history over N days |
 
+### Visual
+| Tool | Purpose |
+|------|---------|
+| `mt5_screenshot_chart` | PNG of the MT5 terminal (Windows). Captures whatever is visible — doesn't switch charts. Use `prefer_child=True` + `symbol` to attempt to capture a chart sub-window (may be fragile). |
+
 ## Symbol Format
 
 All tools accept any symbol format and auto-resolve to FTMO broker names:
