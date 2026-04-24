@@ -1,0 +1,30 @@
+# Python caches
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual envs
+.venv/
+venv/
+env/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local OMC/Claude state (not for sharing)
+.omc/
+.claude/
+
+# Local env (in case anyone adds one)
+.env
+.env.*
+
+# Log files
+*.log
